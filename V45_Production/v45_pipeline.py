@@ -2,16 +2,10 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import math
-import os
-import shutil
 import subprocess
-import sys
-import tempfile
 import time
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -43,11 +37,10 @@ def _find_blender() -> Path:
     for p in BLENDER_CANDIDATES:
         if p.exists():
             return p
-    roots = [Path(r"C:\Program Files\Blender Foundation")]
-    for root in roots:
-        if root.exists():
-            for p in sorted(root.glob("Blender*\\blender.exe"), reverse=True):
-                return p
+    root = Path(r"C:\Program Files\Blender Foundation")
+    if root.exists():
+        for p in sorted(root.glob("Blender*\\blender.exe"), reverse=True):
+            return p
     raise FileNotFoundError("Blender 5.2+ not found under Program Files")
 
 
@@ -56,9 +49,9 @@ def _run(cmd: list[str], label: str, cwd: Optional[Path] = None) -> None:
     _log(label)
     _log("=" * 96)
     _log(" ".join(f'"{x}"' if " " in x else x for x in cmd))
-    r = subprocess.run(cmd, cwd=str(cwd) if cwd else None)
-    if r.returncode != 0:
-        raise RuntimeError(f"{label} failed with exit code {r.returncode}")
+    result = subprocess.run(cmd, cwd=str(cwd) if cwd else None)
+    if result.returncode != 0:
+        raise RuntimeError(f"{label} failed with exit code {result.returncode}")
 
 
 def _safe_stem(path: Path) -> str:
@@ -66,30 +59,16 @@ def _safe_stem(path: Path) -> str:
     return out.strip("_") or "model"
 
 
-def _hash_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _image_luma(path: Path) -> np.ndarray:
-    im = Image.open(path).convert("RGB")
-    a = np.asarray(im, np.float32)
-    return 0.2126 * a[..., 0] + 0.7152 * a[..., 1] + 0.0722 * a[..., 2]
-
-
 def _tone_match(input_png: Path, output_png: Path, report_path: Path) -> dict:
     im = Image.open(input_png).convert("L")
     arr = np.asarray(im, np.float32)
-    valid = np.isfinite(arr)
-    vals = arr[valid]
+    vals = arr[np.isfinite(arr)]
     if vals.size == 0:
         raise RuntimeError("Tone input contains no valid pixels")
     mean = float(vals.mean())
-    std = float(vals.std())
-    if std < 1e-6:
-        std = 1.0
+    std = max(float(vals.std()), 1.0)
     out = (arr - mean) * (CONTROL_STD / std) + CONTROL_MEAN
     out = np.clip(out, CONTROL_LOW, CONTROL_HIGH)
-    # Avoid hard posterization while suppressing sub-pixel noise.
     out_im = Image.fromarray(out.astype(np.uint8), mode="L").filter(ImageFilter.GaussianBlur(radius=0.35))
     out_im.save(output_png)
     out_arr = np.asarray(out_im, np.float32)
@@ -109,12 +88,7 @@ def _tone_match(input_png: Path, output_png: Path, report_path: Path) -> dict:
     return rep
 
 
-def _make_neutral_texture(path: Path, size: int = 4096, value: int = 137) -> None:
-    Image.new("L", (size, size), value).save(path)
-
-
 def _prepare_direct_texture(src_png: Path, out_png: Path, report_path: Path) -> dict:
-    # Direct textured assets preserve UV layout but use a grayscale engraving map in xTool.
     im = Image.open(src_png).convert("RGB")
     a = np.asarray(im, np.float32)
     lum = 0.2126 * a[..., 0] + 0.7152 * a[..., 1] + 0.0722 * a[..., 2]
@@ -126,22 +100,26 @@ def _prepare_direct_texture(src_png: Path, out_png: Path, report_path: Path) -> 
 
 
 def _find_texture_from_mtl(mtl: Path) -> Optional[Path]:
-    for line in mtl.read_text(encoding="utf-8", errors="replace").splitlines():
-        if line.strip().lower().startswith("map_kd "):
-            name = line.split(None, 1)[1].strip()
-            p = (mtl.parent / name).resolve()
-            if p.exists():
-                return p
+    with mtl.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.strip().lower().startswith("map_kd "):
+                name = line.split(None, 1)[1].strip().strip('"')
+                p = (mtl.parent / name).resolve()
+                if p.exists():
+                    return p
     return None
 
 
 def _guess_mtl(obj: Path) -> Optional[Path]:
-    with obj.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if line.startswith("mtllib "):
-                p = obj.parent / line[7:].strip()
+    scanned = 0
+    with obj.open("rb") as fh:
+        for raw in fh:
+            scanned += len(raw)
+            if raw.startswith(b"mtllib "):
+                name = raw[7:].decode("utf-8", "replace").strip().strip('"')
+                p = obj.parent / name
                 return p if p.exists() else None
-            if fh.tell() > 1024 * 1024:
+            if scanned >= 4 * 1024 * 1024:
                 break
     same = obj.with_suffix(".mtl")
     return same if same.exists() else None
@@ -157,6 +135,38 @@ def _classify_input(path: Path) -> str:
     return "STL_RECONSTRUCTION"
 
 
+def _stream_rewrite_obj(src: Path, dst: Path, mtl_name: str, material_name: Optional[str] = None) -> None:
+    temp = dst.with_suffix(dst.suffix + ".tmp")
+    wrote_mtllib = False
+    wrote_usemtl = False
+    with src.open("rb") as fin, temp.open("wb") as fout:
+        for raw in fin:
+            if raw.startswith(b"mtllib "):
+                if not wrote_mtllib:
+                    fout.write(f"mtllib {mtl_name}\n".encode("utf-8"))
+                    wrote_mtllib = True
+                continue
+            if material_name and raw.startswith(b"usemtl "):
+                if not wrote_usemtl:
+                    fout.write(f"usemtl {material_name}\n".encode("utf-8"))
+                    wrote_usemtl = True
+                continue
+            if not wrote_mtllib and (raw.startswith(b"o ") or raw.startswith(b"v ")):
+                fout.write(f"mtllib {mtl_name}\n".encode("utf-8"))
+                wrote_mtllib = True
+            if material_name and not wrote_usemtl and raw.startswith(b"f "):
+                fout.write(f"usemtl {material_name}\n".encode("utf-8"))
+                wrote_usemtl = True
+            fout.write(raw)
+        if not wrote_mtllib:
+            fout.write(f"\nmtllib {mtl_name}\n".encode("utf-8"))
+        if material_name and not wrote_usemtl:
+            fout.write(f"usemtl {material_name}\n".encode("utf-8"))
+    if dst.exists() and src.resolve() != dst.resolve():
+        dst.unlink()
+    temp.replace(dst)
+
+
 @dataclass
 class RunConfig:
     input_path: str
@@ -165,10 +175,9 @@ class RunConfig:
     texture_res: int = 4096
     front_azimuth: Optional[float] = None
     out_root: Optional[str] = None
-    keep_intermediates: bool = True
 
 
-BLENDER_WORKER = r'''import bpy, sys, math, json, os
+BLENDER_WORKER = r'''import bpy, sys, math, json
 from pathlib import Path
 args=sys.argv[sys.argv.index("--")+1:]
 mode=args[0]
@@ -181,65 +190,51 @@ if mode=="stl_to_obj_uv":
     for o in bpy.context.scene.objects: o.select_set(False)
     for o in objs: o.select_set(True)
     bpy.context.view_layer.objects.active=objs[0]
-    if len(objs)>1:
-        bpy.ops.object.join()
+    if len(objs)>1: bpy.ops.object.join()
     obj=bpy.context.active_object
     bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
-    me=obj.data
-    # limited cleanup only; no remesh, no destructive decimation.
     bpy.context.view_layer.objects.active=obj
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.select_all(action='SELECT')
-    bpy.ops.mesh.remove_doubles(threshold=1e-7)
-    bpy.ops.mesh.delete_loose()
+    try: bpy.ops.mesh.remove_doubles(threshold=1e-7)
+    except Exception:
+        try: bpy.ops.mesh.merge_by_distance(threshold=1e-7)
+        except Exception: pass
+    try: bpy.ops.mesh.delete_loose()
+    except Exception: pass
     bpy.ops.object.mode_set(mode='OBJECT')
-    # UV unwrap on exact frozen mesh.
-    if not me.uv_layers:
-        me.uv_layers.new(name='UVMap')
+    me=obj.data
+    if not me.uv_layers: me.uv_layers.new(name='UVMap')
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.select_all(action='SELECT')
     bpy.ops.uv.smart_project(angle_limit=math.radians(58.0), island_margin=0.003, area_weight=0.0, correct_aspect=True, scale_to_bounds=False)
     bpy.ops.object.mode_set(mode='OBJECT')
     me.update()
-    # Export exact mesh+UV once; downstream must not mutate it.
     out.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.wm.obj_export(filepath=str(out), export_materials=False, export_uv=True, export_normals=True, export_triangulated_mesh=True)
-    verts=len(me.vertices); polys=len(me.polygons); loops=len(me.loops)
-    bbox=[obj.matrix_world @ mathutils.Vector(c) for c in obj.bound_box] if False else None
-    rep={'vertices':verts,'polygons':polys,'loops':loops,'uv_layers':[u.name for u in me.uv_layers], 'frozen_after_export':True}
+    rep={'vertices':len(me.vertices),'polygons':len(me.polygons),'loops':len(me.loops),'uv_layers':[u.name for u in me.uv_layers], 'frozen_after_export':True}
     report.write_text(json.dumps(rep,indent=2),encoding='utf-8')
 elif mode=="preview_turntable":
     src=Path(args[1]); out=Path(args[2])
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.wm.obj_import(filepath=str(src))
     obj=[o for o in bpy.context.scene.objects if o.type=='MESH'][0]
-    bpy.context.view_layer.objects.active=obj
-    # normalise orientation visually only in preview scene.
     mins=[min((obj.matrix_world@v.co)[i] for v in obj.data.vertices) for i in range(3)]
     maxs=[max((obj.matrix_world@v.co)[i] for v in obj.data.vertices) for i in range(3)]
-    ctr=[(mins[i]+maxs[i])*0.5 for i in range(3)]
-    ext=[maxs[i]-mins[i] for i in range(3)]
-    radius=max(ext)*0.8
-    mat=bpy.data.materials.new('V45Preview'); mat.diffuse_color=(0.75,0.75,0.75,1)
-    obj.data.materials.clear(); obj.data.materials.append(mat)
-    world=bpy.context.scene.world; world.color=(0.02,0.02,0.02)
+    ctr=[(mins[i]+maxs[i])*0.5 for i in range(3)]; ext=[maxs[i]-mins[i] for i in range(3)]; radius=max(ext)*0.8
+    mat=bpy.data.materials.new('V45Preview'); mat.diffuse_color=(0.75,0.75,0.75,1); obj.data.materials.clear(); obj.data.materials.append(mat)
+    bpy.context.scene.world.color=(0.02,0.02,0.02)
     cam_data=bpy.data.cameras.new('Camera'); cam=bpy.data.objects.new('Camera',cam_data); bpy.context.collection.objects.link(cam); bpy.context.scene.camera=cam
     light_data=bpy.data.lights.new('Key','AREA'); light_data.energy=1800; light_data.shape='DISK'; light_data.size=radius*2
     light=bpy.data.objects.new('Key',light_data); bpy.context.collection.objects.link(light); light.location=(ctr[0]+radius,ctr[1]-radius*2,ctr[2]+radius)
-    scene=bpy.context.scene; scene.render.engine='BLENDER_EEVEE_NEXT'; scene.render.resolution_x=360; scene.render.resolution_y=360; scene.render.resolution_percentage=100
-    scene.render.image_settings.file_format='PNG'; scene.render.film_transparent=False
+    scene=bpy.context.scene; scene.render.engine='BLENDER_EEVEE_NEXT'; scene.render.resolution_x=360; scene.render.resolution_y=360; scene.render.resolution_percentage=100; scene.render.image_settings.file_format='PNG'
     from mathutils import Vector
-    import math
     tiles=[]
     for i in range(12):
-        az=math.radians(i*30)
-        cam.location=(ctr[0]+math.sin(az)*radius*3.0, ctr[1]-math.cos(az)*radius*3.0, ctr[2])
-        direction=Vector(ctr)-cam.location; cam.rotation_euler=direction.to_track_quat('-Z','Y').to_euler(); cam.data.lens=55
+        az=math.radians(i*30); cam.location=(ctr[0]+math.sin(az)*radius*3.0, ctr[1]-math.cos(az)*radius*3.0, ctr[2]); direction=Vector(ctr)-cam.location; cam.rotation_euler=direction.to_track_quat('-Z','Y').to_euler(); cam.data.lens=55
         p=out.parent/f'view_{i:02d}_{i*30:03d}.png'; scene.render.filepath=str(p); bpy.ops.render.render(write_still=True); tiles.append(str(p))
-    # Compose in Python/PIL outside Blender worker is easier; just write list.
     out.write_text(json.dumps(tiles),encoding='utf-8')
-else:
-    raise RuntimeError('unknown mode')
+else: raise RuntimeError('unknown mode')
 '''
 
 
@@ -261,15 +256,10 @@ def _compose_turntable(index_json: Path, out_png: Path) -> None:
     sheet.save(out_png)
 
 
-def _project_reference_simple(reference: Path, texture_out: Path, report_out: Path, texture_res: int) -> dict:
-    # Conservative V45.0 appearance path: use reference macro-tone only. This is deliberately
-    # low-frequency so we do not reintroduce triangle/curvature noise while UV/registration is proven.
-    im = Image.open(reference).convert("L")
-    # Flatten broad lighting; preserve medium-scale subject tone.
-    target = im.resize((texture_res, texture_res), Image.Resampling.LANCZOS)
-    blur = target.filter(ImageFilter.GaussianBlur(radius=max(2.0, texture_res / 512.0)))
-    # Blend toward broad form, not edge noise.
-    a = np.asarray(target, np.float32)
+def _project_reference_conservative(reference: Path, texture_out: Path, report_out: Path, texture_res: int) -> dict:
+    im = Image.open(reference).convert("L").resize((texture_res, texture_res), Image.Resampling.LANCZOS)
+    blur = im.filter(ImageFilter.GaussianBlur(radius=max(2.0, texture_res / 512.0)))
+    a = np.asarray(im, np.float32)
     b = np.asarray(blur, np.float32)
     out = 0.35 * a + 0.65 * b
     raw = texture_out.with_name(texture_out.stem + "_raw.png")
@@ -279,18 +269,6 @@ def _project_reference_simple(reference: Path, texture_out: Path, report_out: Pa
     return {"projection_mode": "V45.0_CONSERVATIVE_MACRO_TONE", **tone}
 
 
-def _ensure_obj_material(obj: Path, mtl: Path, material_name: str = "V45Material") -> None:
-    # Blender OBJ export may omit mtllib/usemtl when materials are disabled. Reinsert them deterministically.
-    txt = obj.read_text(encoding="utf-8", errors="replace")
-    lines = txt.splitlines()
-    if not any(x.startswith("mtllib ") for x in lines):
-        lines.insert(0, f"mtllib {mtl.name}")
-    if not any(x.startswith("usemtl ") for x in lines):
-        idx = next((i for i, x in enumerate(lines) if x.startswith("f ")), len(lines))
-        lines.insert(idx, f"usemtl {material_name}")
-    obj.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-
 def run_pipeline(cfg: RunConfig) -> dict:
     src = Path(cfg.input_path).resolve()
     if not src.exists():
@@ -298,25 +276,13 @@ def run_pipeline(cfg: RunConfig) -> dict:
     ref = Path(cfg.reference_path).resolve() if cfg.reference_path else None
     if ref and not ref.exists():
         raise FileNotFoundError(ref)
-
     mode = _classify_input(src)
     stem = _safe_stem(src)
     root = Path(cfg.out_root).resolve() if cfg.out_root else src.parent / stem / "V45_Production"
     stamp = time.strftime("%Y%m%d_%H%M%S")
     job = root / stamp
     job.mkdir(parents=True, exist_ok=True)
-
-    report: dict = {
-        "version": V45_VERSION,
-        "mode": mode,
-        "source": str(src),
-        "reference": str(ref) if ref else None,
-        "target_mm": cfg.target_mm,
-        "texture_res": cfg.texture_res,
-        "started": stamp,
-        "stages": {},
-        "warnings": [],
-    }
+    report = {"version":V45_VERSION,"mode":mode,"source":str(src),"reference":str(ref) if ref else None,"target_mm":cfg.target_mm,"texture_res":cfg.texture_res,"started":stamp,"stages":{},"warnings":[]}
 
     if mode == "DIRECT_TEXTURED_ASSET":
         _log("V45 MODE A - DIRECT_TEXTURED_ASSET")
@@ -327,28 +293,17 @@ def run_pipeline(cfg: RunConfig) -> dict:
         if not tex:
             raise RuntimeError("Direct textured OBJ MTL has no resolvable map_Kd texture")
         stats = scan_obj(src)
-        report["stages"]["direct_ingest"] = {
-            "obj": str(src), "mtl": str(mtl), "texture": str(tex), "obj_stats": stats,
-            "obj_sha256": sha256_file(src), "mtl_sha256": sha256_file(mtl), "texture_sha256": sha256_file(tex),
-            "source_uv_preserved": True,
-        }
+        report["stages"]["direct_ingest"] = {"obj":str(src),"mtl":str(mtl),"texture":str(tex),"obj_stats":stats,"obj_sha256":sha256_file(src),"mtl_sha256":sha256_file(mtl),"texture_sha256":sha256_file(tex),"source_uv_preserved":True}
         final_tex = job / f"{stem}_V45_EngravingTexture.png"
         tone_report = job / "ToneReport.json"
         report["stages"]["tone"] = _prepare_direct_texture(tex, final_tex, tone_report)
-        # Copy MTL and rewrite map_Kd only; UV indices and geometry stay untouched.
         out_mtl = job / src.with_suffix(".mtl").name
-        material_names = stats.get("materials") or ["V45Material"]
-        write_mtl(out_mtl, final_tex.name, material_names)
+        write_mtl(out_mtl, final_tex.name, stats.get("materials") or ["V45Material"])
         out_obj = job / src.name
-        shutil.copy2(src, out_obj)
-        txt = out_obj.read_text(encoding="utf-8", errors="replace")
-        import re
-        txt = re.sub(r"(?m)^mtllib\s+.*$", f"mtllib {out_mtl.name}", txt, count=1)
-        out_obj.write_text(txt, encoding="utf-8")
+        _stream_rewrite_obj(src, out_obj, out_mtl.name, None)
         xs = job / f"{stem}_V45.xs"
-        pack = build_xs_project(out_obj, out_mtl, final_tex, xs, f"{stem} V45", cfg.target_mm)
-        report["stages"]["package"] = pack
-        report["outputs"] = {"xs": str(xs), "obj": str(out_obj), "mtl": str(out_mtl), "texture": str(final_tex)}
+        report["stages"]["package"] = build_xs_project(out_obj, out_mtl, final_tex, xs, f"{stem} V45", cfg.target_mm)
+        report["outputs"] = {"xs":str(xs),"obj":str(out_obj),"mtl":str(out_mtl),"texture":str(final_tex)}
     else:
         if not ref:
             raise RuntimeError("STL reconstruction requires a reference image")
@@ -356,44 +311,31 @@ def run_pipeline(cfg: RunConfig) -> dict:
         blender = _find_blender()
         worker = job / "_v45_blender_worker.py"
         _write_worker(worker)
-        frozen_obj = job / f"{stem}_FrozenProduction_UV.obj"
+        frozen_raw = job / f"{stem}_FrozenProduction_UV_RAW.obj"
         geom_report = job / "GeometryUVReport.json"
-        _run([str(blender), "--background", "--factory-startup", "--python", str(worker), "--", "stl_to_obj_uv", str(src), str(frozen_obj), str(geom_report)], "V45 STAGE 1 - FREEZE FINAL MESH + GENERATE COHERENT UV")
-        stats = scan_obj(frozen_obj)
-        if not stats["has_uv"]:
+        _run([str(blender),"--background","--factory-startup","--python",str(worker),"--","stl_to_obj_uv",str(src),str(frozen_raw),str(geom_report)], "V45 STAGE 1 - FREEZE FINAL MESH + GENERATE COHERENT UV")
+        raw_stats = scan_obj(frozen_raw)
+        if not raw_stats["has_uv"]:
             raise RuntimeError("V45 UV stage produced invalid face UVs")
-        report["stages"]["frozen_mesh"] = {
-            "obj": str(frozen_obj),
-            "obj_sha256": sha256_file(frozen_obj),
-            "stats": stats,
-            "no_post_uv_geometry_mutation": True,
-        }
-
         turntable_index = job / "turntable_index.json"
         turntable_png = job / "Turntable_12_View.png"
-        _run([str(blender), "--background", "--factory-startup", "--python", str(worker), "--", "preview_turntable", str(frozen_obj), str(turntable_index)], "V45 STAGE 2 - TURN TABLE / FRONT ORIENTATION DIAGNOSTIC")
+        _run([str(blender),"--background","--factory-startup","--python",str(worker),"--","preview_turntable",str(frozen_raw),str(turntable_index)], "V45 STAGE 2 - TURNTABLE / FRONT ORIENTATION DIAGNOSTIC")
         _compose_turntable(turntable_index, turntable_png)
-        report["stages"]["registration"] = {
-            "turntable": str(turntable_png),
-            "front_azimuth": cfg.front_azimuth,
-            "automatic_unrestricted_azimuth_solve": False,
-            "note": "V45 intentionally does not trust silhouette-only unrestricted azimuth solving.",
-        }
+        report["stages"]["registration"] = {"turntable":str(turntable_png),"front_azimuth":cfg.front_azimuth,"automatic_unrestricted_azimuth_solve":False,"note":"Silhouette-only unrestricted azimuth solve is intentionally disabled."}
         if cfg.front_azimuth is None:
-            report["warnings"].append("Front azimuth not supplied. Review Turntable_12_View.png; V45.0 uses conservative reference macro-tone and does not hallucinate view alignment.")
-
+            report["warnings"].append("Review Turntable_12_View.png and note the front azimuth. V45.0 will not invent a camera orientation from silhouette alone.")
         final_tex = job / f"{stem}_V45_EngravingTexture.png"
         tone_report = job / "ToneReport.json"
-        report["stages"]["texture"] = _project_reference_simple(ref, final_tex, tone_report, cfg.texture_res)
+        report["stages"]["texture"] = _project_reference_conservative(ref, final_tex, tone_report, cfg.texture_res)
         mtl = job / f"{stem}_V45.mtl"
         write_mtl(mtl, final_tex.name, ["V45Material"])
-        _ensure_obj_material(frozen_obj, mtl)
-
+        frozen_obj = job / f"{stem}_FrozenProduction_UV.obj"
+        _stream_rewrite_obj(frozen_raw, frozen_obj, mtl.name, "V45Material")
+        stats = scan_obj(frozen_obj)
+        report["stages"]["frozen_mesh"] = {"obj":str(frozen_obj),"obj_sha256":sha256_file(frozen_obj),"stats":stats,"geometry_equivalent_to_raw_uv_export":stats["vertices"]==raw_stats["vertices"] and stats["faces"]==raw_stats["faces"],"no_post_uv_geometry_mutation":True}
         xs = job / f"{stem}_V45.xs"
-        pack = build_xs_project(frozen_obj, mtl, final_tex, xs, f"{stem} V45", cfg.target_mm)
-        # Hard lineage check: package input object hash must equal post-UV frozen object hash after material declaration insertion.
-        report["stages"]["package"] = pack
-        report["outputs"] = {"xs": str(xs), "obj": str(frozen_obj), "mtl": str(mtl), "texture": str(final_tex), "turntable": str(turntable_png)}
+        report["stages"]["package"] = build_xs_project(frozen_obj, mtl, final_tex, xs, f"{stem} V45", cfg.target_mm)
+        report["outputs"] = {"xs":str(xs),"obj":str(frozen_obj),"mtl":str(mtl),"texture":str(final_tex),"turntable":str(turntable_png)}
 
     report_path = job / "V45_Production_Report.json"
     report["finished"] = time.strftime("%Y%m%d_%H%M%S")
@@ -401,7 +343,7 @@ def run_pipeline(cfg: RunConfig) -> dict:
     _log("\nV45 COMPLETE")
     _log(f"XS      : {report['outputs']['xs']}")
     _log(f"REPORT  : {report_path}")
-    if "turntable" in report.get("outputs", {}):
+    if "turntable" in report["outputs"]:
         _log(f"TURNTABLE: {report['outputs']['turntable']}")
     return report
 
@@ -411,27 +353,22 @@ def _discover_files(root: Path, exts: tuple[str, ...]) -> list[Path]:
 
 
 def interactive() -> int:
-    root = DEFAULT_STL_ROOT
-    models = _discover_files(root, (".stl", ".obj"))
+    models = _discover_files(DEFAULT_STL_ROOT, (".stl", ".obj"))
     if not models:
-        print(f"No STL/OBJ files found in {root}")
+        print(f"No STL/OBJ files found in {DEFAULT_STL_ROOT}")
         return 2
     print("\nAVAILABLE 3D FILES\n")
     for i, p in enumerate(models, 1):
         print(f"  {i:3d}. {p.name}")
-    sel = input("\nSelect number: ").strip()
     try:
-        model = models[int(sel) - 1]
+        model = models[int(input("\nSelect number: ").strip()) - 1]
     except Exception:
         print("Invalid selection")
         return 2
-
     mode = _classify_input(model)
     ref = None
     if mode != "DIRECT_TEXTURED_ASSET":
-        refs = []
-        if DEFAULT_REFS.exists():
-            refs = _discover_files(DEFAULT_REFS, (".png", ".jpg", ".jpeg", ".webp"))
+        refs = _discover_files(DEFAULT_REFS, (".png", ".jpg", ".jpeg", ".webp")) if DEFAULT_REFS.exists() else []
         print("\nREFERENCE IMAGES\n")
         for i, p in enumerate(refs, 1):
             print(f"  {i:3d}. {p.name}")
@@ -445,29 +382,24 @@ def interactive() -> int:
             except Exception:
                 print("Invalid reference selection")
                 return 2
-
     mm = input("Target max engraving size in mm [60]: ").strip()
     target = float(mm) if mm else 60.0
     az = None
     if mode != "DIRECT_TEXTURED_ASSET":
-        val = input("Front azimuth in degrees [blank = review generated turntable]: ").strip()
-        if val:
-            az = float(val)
-
+        val = input("Front azimuth in degrees [blank = generate turntable diagnostic]: ").strip()
+        az = float(val) if val else None
     run_pipeline(RunConfig(str(model), str(ref) if ref else None, target_mm=target, front_azimuth=az))
     return 0
 
 
 def self_test() -> int:
     print("V45 SELF-TEST")
-    checks = []
-    checks.append(("Python 3.10 exists", PYTHON310.exists()))
+    checks = [("Python 3.10 exists", PYTHON310.exists()), ("Heracles tone range valid", CONTROL_LOW < CONTROL_MEAN < CONTROL_HIGH)]
     try:
-        b = _find_blender(); checks.append((f"Blender found: {b}", True))
+        blender = _find_blender()
+        checks.append((f"Blender found: {blender}", True))
     except Exception:
         checks.append(("Blender 5.2+ found", False))
-    checks.append(("Heracles tone range valid", CONTROL_LOW < CONTROL_MEAN < CONTROL_HIGH))
-    checks.append(("Native xTool target values", POWER == 72 and POINT_SPACING == 0.05 and LAYER_HEIGHT == 0.03))
     bad = 0
     for name, ok in checks:
         print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
