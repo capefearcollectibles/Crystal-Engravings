@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title V45.0.2 UV-First Subsurface Engraving Pipeline
+title V45.0.3 UV-First Subsurface Engraving Pipeline
 cd /d %~dp0
 
 set PY310=C:\Program Files\Python310\python.exe
@@ -13,7 +13,7 @@ if not exist "%PY310%" (
 )
 
 echo ================================================================
-echo V45.0.2 UV-FIRST SUBSURFACE ENGRAVING PIPELINE
+echo V45.0.3 UV-FIRST SUBSURFACE ENGRAVING PIPELINE
 echo ================================================================
 echo Python: %PY310%
 echo Root:   C:\STL
